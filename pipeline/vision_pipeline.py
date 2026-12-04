@@ -4,6 +4,9 @@ import cv2
 import numpy as np
 import psycopg2
 from ultralytics import YOLO
+from dotenv import load_dotenv
+
+load_dotenv()
 
 RTSP_URL = os.getenv("RTSP_URL", "rtsp://localhost:8554/traffic")
 FALLBACK_VIDEO = os.getenv("FALLBACK_VIDEO", "")  # Optional: e.g. mediamtx/traffic.mp4
@@ -19,7 +22,7 @@ DB_CONFIG = {
     "port": int(os.getenv("DB_PORT", "5432")),
     "dbname": os.getenv("DB_NAME", "vehicle_analytics"),
     "user": os.getenv("DB_USER", "postgres"),
-    "password": os.getenv("DB_PASSWORD", "vaish8485"),
+    "password": os.getenv("DB_PASSWORD"),
 }
 
 
@@ -76,14 +79,15 @@ def insert_vehicle_event(conn, vehicle_id: int, vehicle_type: str, color: str, d
 
 def open_capture(source: str):
     if source.startswith("rtsp://"):
-        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+            "rtsp_transport;tcp|stimeout;5000000"
+        )
+
     cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+
     if cap.isOpened():
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
-            cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000)
-        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
-            cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+
     return cap
 
 
