@@ -13,8 +13,8 @@ FALLBACK_VIDEO = os.getenv("FALLBACK_VIDEO", "")  # Optional: e.g. mediamtx/traf
 VEHICLE_CLASSES = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
 LINE_Y_RATIO = float(os.getenv("LINE_Y_RATIO", "0.55"))
 LINE_BAND = int(os.getenv("LINE_BAND", "12"))
-FRAME_WIDTH = int(os.getenv("FRAME_WIDTH", "640"))
-FRAME_HEIGHT = int(os.getenv("FRAME_HEIGHT", "360"))
+FRAME_WIDTH = int(os.getenv("FRAME_WIDTH", "480"))
+FRAME_HEIGHT = int(os.getenv("FRAME_HEIGHT", "270"))
 MODEL_PATH = os.getenv("MODEL_PATH", "yolov8n.pt")
 
 DB_CONFIG = {
@@ -143,7 +143,7 @@ def main():
                 frame,
                 persist=True,
                 classes=list(VEHICLE_CLASSES.keys()),
-                imgsz=416,
+                imgsz=320,
                 verbose=False,
             )
 
