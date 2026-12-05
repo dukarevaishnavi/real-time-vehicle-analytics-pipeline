@@ -1,117 +1,368 @@
-import os
+﻿import os
+import time
+from pathlib import Path
 from typing import Optional
-from fastapi import FastAPI, Query, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+
 from dotenv import load_dotenv
+from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent.parent
+ENV_PATH = BASE_DIR / ".env"
+load_dotenv(dotenv_path=ENV_PATH, override=True)
 
-app = FastAPI(title="Vehicle Analytics API", version="1.0.0")
+DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
+DB_PORT = os.getenv("DB_PORT", "5432")
+DB_NAME = os.getenv("DB_NAME", "vehicle_analytics")
+DB_USER = os.getenv("DB_USER", "postgres")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "vaish8485")
+
+TABLE_NAME = os.getenv("DB_TABLE", "vehicle_events")
+
+FRAME_CANDIDATES = [
+    BASE_DIR / "pipeline" / "latest_frame.jpg",
+]
+
+app = FastAPI(title="Vehicle Analytics & Live Vision API")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-DB_CONFIG = {
-    "host": os.getenv("DB_HOST", "localhost"),
-    "port": int(os.getenv("DB_PORT", "5432")),
-    "dbname": os.getenv("DB_NAME", "vehicle_analytics"),
-    "user": os.getenv("DB_USER", "postgres"),
-    "password": os.getenv("DB_PASSWORD", "vaish8485"),
-}
-
 
 def get_conn():
-    return psycopg2.connect(**DB_CONFIG, cursor_factory=RealDictCursor)
+    return psycopg2.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        dbname=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        connect_timeout=5,
+    )
 
 
-@app.get("/health")
-def health_check():
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1 AS ok;")
-                cur.fetchone()
-        return {"status": "ok", "database": DB_CONFIG["dbname"]}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+def get_table_columns(conn, table_name: str = TABLE_NAME) -> set:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = %s
+            """,
+            (table_name,),
+        )
+        return {row[0] for row in cur.fetchall()}
+
+
+def build_where_clause(
+    cols: set,
+    date_str: Optional[str] = None,
+    source_label: Optional[str] = None,
+    vehicle_type: Optional[str] = None,
+    direction: Optional[str] = None,
+):
+    clauses = []
+    params = []
+
+    if date_str and "timestamp" in cols:
+        clauses.append("DATE(timestamp) = %s")
+        params.append(date_str)
+    elif date_str and "created_at" in cols:
+        clauses.append("DATE(created_at) = %s")
+        params.append(date_str)
+
+    if source_label and source_label != "ALL" and "source_label" in cols:
+        clauses.append("source_label = %s")
+        params.append(source_label)
+
+    if vehicle_type and vehicle_type != "ALL":
+        for col_name in ("vehicle_type", "type", "class_name", "label"):
+            if col_name in cols:
+                clauses.append(f"LOWER({col_name}) = LOWER(%s)")
+                params.append(vehicle_type)
+                break
+
+    if direction and direction != "ALL":
+        for col_name in ("direction", "dir"):
+            if col_name in cols:
+                clauses.append(f"UPPER({col_name}) = UPPER(%s)")
+                params.append(direction)
+                break
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where_sql, params
+
+
+@app.get("/")
+def root():
+    return {"status": "ok", "message": "Vehicle Analytics API running"}
 
 
 @app.get("/api/summary")
-def get_summary():
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT
-                    COUNT(*) AS total_events,
-                    COUNT(*) FILTER (WHERE UPPER(direction) = 'IN') AS total_in,
-                    COUNT(*) FILTER (WHERE UPPER(direction) = 'OUT') AS total_out
-                FROM vehicle_events;
-            """)
-            totals = cur.fetchone()
+def get_summary(
+    date: Optional[str] = Query(default=None),
+    source_label: Optional[str] = Query(default=None),
+    vehicle_type: Optional[str] = Query(default=None),
+    direction: Optional[str] = Query(default=None),
+):
+    try:
+        with get_conn() as conn:
+            cols = get_table_columns(conn, TABLE_NAME)
+            if not cols:
+                return {
+                    "total_events": 0,
+                    "total_in": 0,
+                    "total_out": 0,
+                    "total_challans": 0,
+                    "by_type": [],
+                    "by_color": [],
+                }
 
-            cur.execute("""
-                SELECT vehicle_type, COUNT(*) AS count
-                FROM vehicle_events
-                GROUP BY vehicle_type
-                ORDER BY count DESC;
-            """)
-            by_type = cur.fetchall()
+            where_sql, params = build_where_clause(
+                cols, date, source_label, vehicle_type, direction
+            )
 
-            cur.execute("""
-                SELECT color, COUNT(*) AS count
-                FROM vehicle_events
-                GROUP BY color
-                ORDER BY count DESC;
-            """)
-            by_color = cur.fetchall()
+            dir_col = "direction" if "direction" in cols else ("dir" if "dir" in cols else None)
+            type_col = next(
+                (c for c in ("vehicle_type", "type", "class_name", "label") if c in cols),
+                None,
+            )
+            color_col = next((c for c in ("color", "vehicle_color") if c in cols), None)
+            challan_col = next(
+                (c for c in ("challan", "is_challan", "violation") if c in cols),
+                None,
+            )
 
-    return {
-        "totals": totals,
-        "by_vehicle_type": by_type,
-        "by_color": by_color,
-    }
+            in_expr = (
+                f"COUNT(*) FILTER (WHERE UPPER({dir_col}) = 'IN')"
+                if dir_col
+                else "0"
+            )
+            out_expr = (
+                f"COUNT(*) FILTER (WHERE UPPER({dir_col}) = 'OUT')"
+                if dir_col
+                else "0"
+            )
+            challan_expr = (
+                f"COUNT(*) FILTER (WHERE {challan_col} IS TRUE OR UPPER(CAST({challan_col} AS TEXT)) IN ('TRUE', '1', 'YES', 'CHALLAN'))"
+                if challan_col
+                else "0"
+            )
+
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS total_events,
+                        {in_expr} AS total_in,
+                        {out_expr} AS total_out,
+                        {challan_expr} AS total_challans
+                    FROM {TABLE_NAME}
+                    {where_sql}
+                    """,
+                    params,
+                )
+                counts = cur.fetchone() or {}
+
+                by_type = []
+                if type_col:
+                    cur.execute(
+                        f"""
+                        SELECT COALESCE({type_col}, 'unknown') AS name, COUNT(*) AS count
+                        FROM {TABLE_NAME}
+                        {where_sql}
+                        GROUP BY 1
+                        ORDER BY count DESC
+                        """,
+                        params,
+                    )
+                    by_type = cur.fetchall()
+
+                by_color = []
+                if color_col:
+                    cur.execute(
+                        f"""
+                        SELECT COALESCE({color_col}, 'unknown') AS name, COUNT(*) AS count
+                        FROM {TABLE_NAME}
+                        {where_sql}
+                        GROUP BY 1
+                        ORDER BY count DESC
+                        """,
+                        params,
+                    )
+                    by_color = cur.fetchall()
+
+            return {
+                "total_events": int(counts.get("total_events") or 0),
+                "total_in": int(counts.get("total_in") or 0),
+                "total_out": int(counts.get("total_out") or 0),
+                "total_challans": int(counts.get("total_challans") or 0),
+                "by_type": by_type,
+                "by_color": by_color,
+            }
+    except Exception as exc:
+        print("Error in /api/summary:", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Database error in /api/summary: {exc}"},
+        )
+
+
+@app.get("/api/sources")
+def get_sources():
+    try:
+        with get_conn() as conn:
+            cols = get_table_columns(conn, TABLE_NAME)
+            if "source_label" not in cols:
+                return {"sources": []}
+
+            order_col = (
+                "MAX(timestamp)"
+                if "timestamp" in cols
+                else ("MAX(created_at)" if "created_at" in cols else "MAX(id)" if "id" in cols else "source_label")
+            )
+
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    f"""
+                    SELECT
+                        source_label,
+                        COUNT(*) AS event_count
+                    FROM {TABLE_NAME}
+                    WHERE source_label IS NOT NULL AND TRIM(source_label) <> ''
+                    GROUP BY source_label
+                    ORDER BY {order_col} DESC
+                    """
+                )
+                rows = cur.fetchall()
+
+            return {"sources": rows}
+    except Exception as exc:
+        print("Error in /api/sources:", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Database error in /api/sources: {exc}"},
+        )
 
 
 @app.get("/api/events")
 def get_events(
-    limit: int = Query(50, ge=1, le=500),
-    direction: Optional[str] = None,
-    vehicle_type: Optional[str] = None,
-    color: Optional[str] = None,
+    limit: int = Query(default=25, ge=1, le=500),
+    date: Optional[str] = Query(default=None),
+    source_label: Optional[str] = Query(default=None),
+    vehicle_type: Optional[str] = Query(default=None),
+    direction: Optional[str] = Query(default=None),
 ):
-    conditions = []
-    params = []
+    try:
+        with get_conn() as conn:
+            cols = get_table_columns(conn, TABLE_NAME)
+            if not cols:
+                return {"events": []}
 
-    if direction:
-        conditions.append("UPPER(direction) = UPPER(%s)")
-        params.append(direction)
-    if vehicle_type:
-        conditions.append("LOWER(vehicle_type) = LOWER(%s)")
-        params.append(vehicle_type)
-    if color:
-        conditions.append("LOWER(color) = LOWER(%s)")
-        params.append(color)
+            where_sql, params = build_where_clause(
+                cols, date, source_label, vehicle_type, direction
+            )
 
-    where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    query = f"""
-        SELECT *
-        FROM vehicle_events
-        {where_sql}
-        ORDER BY id DESC
-        LIMIT %s;
-    """
-    params.append(limit)
+            order_sql = (
+                "ORDER BY timestamp DESC"
+                if "timestamp" in cols
+                else ("ORDER BY created_at DESC" if "created_at" in cols else ("ORDER BY id DESC" if "id" in cols else ""))
+            )
 
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(query, params)
-            rows = cur.fetchall()
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    f"""
+                    SELECT *
+                    FROM {TABLE_NAME}
+                    {where_sql}
+                    {order_sql}
+                    LIMIT %s
+                    """,
+                    [*params, limit],
+                )
+                rows = cur.fetchall()
 
-    return {"count": len(rows), "events": rows}
+            normalized = []
+            for r in rows:
+                item = dict(r)
+                if "vehicle_type" not in item:
+                    item["vehicle_type"] = (
+                        item.get("type") or item.get("class_name") or item.get("label") or "vehicle"
+                    )
+                if "direction" not in item:
+                    item["direction"] = item.get("dir") or ""
+                if "color" not in item:
+                    item["color"] = item.get("vehicle_color") or "unknown"
+                if "challan" not in item:
+                    raw_ch = item.get("is_challan") or item.get("violation") or False
+                    item["challan"] = bool(raw_ch)
+                normalized.append(item)
+
+            return {"events": normalized}
+    except Exception as exc:
+        print("Error in /api/events:", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Database error in /api/events: {exc}"},
+        )
+
+
+_LAST_FRAME_MTIME = None
+_LAST_FRAME_BYTES = None
+
+
+_LAST_FRAME_MTIME = None
+_LAST_FRAME_BYTES = None
+
+
+def get_latest_frame_bytes():
+    global _LAST_FRAME_MTIME, _LAST_FRAME_BYTES
+    primary = FRAME_CANDIDATES[0]
+    if not primary.exists():
+        return None
+    try:
+        mtime = primary.stat().st_mtime_ns
+        if mtime == _LAST_FRAME_MTIME and _LAST_FRAME_BYTES:
+            return None
+        data = primary.read_bytes()
+        if data:
+            _LAST_FRAME_MTIME = mtime
+            _LAST_FRAME_BYTES = data
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def mjpeg_generator():
+    while True:
+        frame = get_latest_frame_bytes()
+        if frame:
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+            )
+        time.sleep(0.05)
+
+
+@app.get("/api/video_feed")
+def video_feed():
+    return StreamingResponse(
+        mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+@app.get("/api/stream")
+def video_stream():
+    return StreamingResponse(
+        mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )

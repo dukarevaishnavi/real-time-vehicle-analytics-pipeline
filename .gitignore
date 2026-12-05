@@ -4,3 +4,7 @@ __pycache__/
 *.py[cod]
 .env
 .history/
+
+mediamtx/*.mp4
+pipeline/latest_frame.jpg
+*.bak

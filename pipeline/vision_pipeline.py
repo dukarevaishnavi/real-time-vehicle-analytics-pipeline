@@ -1,28 +1,38 @@
 import os
 import time
+from datetime import datetime
 import cv2
 import numpy as np
 import psycopg2
 from ultralytics import YOLO
-from dotenv import load_dotenv
-
-load_dotenv()
 
 RTSP_URL = os.getenv("RTSP_URL", "rtsp://localhost:8554/traffic")
-FALLBACK_VIDEO = os.getenv("FALLBACK_VIDEO", "")  # Optional: e.g. mediamtx/traffic.mp4
+FALLBACK_VIDEO = os.getenv("FALLBACK_VIDEO", "")
+SOURCE_LABEL = os.getenv("SOURCE_LABEL", "traffic_stream")
+RUN_ID = os.getenv("RUN_ID") or datetime.now().strftime("%Y%m%d_%H%M%S")
+SESSION_TAG = f"{SOURCE_LABEL}#{RUN_ID}"
+
 VEHICLE_CLASSES = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
 LINE_Y_RATIO = float(os.getenv("LINE_Y_RATIO", "0.55"))
-LINE_BAND = int(os.getenv("LINE_BAND", "12"))
+LINE_BAND = int(os.getenv("LINE_BAND", "16"))
 FRAME_WIDTH = int(os.getenv("FRAME_WIDTH", "640"))
 FRAME_HEIGHT = int(os.getenv("FRAME_HEIGHT", "360"))
+IMG_SIZE = int(os.getenv("IMG_SIZE", "512"))
+CONF_THRES = float(os.getenv("CONF_THRES", "0.28"))
+IOU_THRES = float(os.getenv("IOU_THRES", "0.50"))
 MODEL_PATH = os.getenv("MODEL_PATH", "yolov8n.pt")
+SHOW_OPENCV_WINDOW = os.getenv("SHOW_OPENCV_WINDOW", "0") == "1"
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LATEST_FRAME_PATH = os.path.join(BASE_DIR, "latest_frame.jpg")
+TMP_FRAME_PATH = os.path.join(BASE_DIR, "latest_frame.tmp.jpg")
 
 DB_CONFIG = {
     "host": os.getenv("DB_HOST", "localhost"),
     "port": int(os.getenv("DB_PORT", "5432")),
     "dbname": os.getenv("DB_NAME", "vehicle_analytics"),
     "user": os.getenv("DB_USER", "postgres"),
-    "password": os.getenv("DB_PASSWORD"),
+    "password": os.getenv("DB_PASSWORD", "vaish8485"),
 }
 
 
@@ -67,32 +77,67 @@ def get_db_connection(existing_conn=None):
     return conn
 
 
-def insert_vehicle_event(conn, vehicle_id: int, vehicle_type: str, color: str, direction: str):
+def ensure_schema(conn):
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            ALTER TABLE vehicle_events
+            ADD COLUMN IF NOT EXISTS source_label VARCHAR(120) DEFAULT 'legacy_data';
+            """
+        )
+        cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_vehicle_events_source_label
+            ON vehicle_events (source_label);
+            """
+        )
+    conn.commit()
+
+
+def insert_vehicle_event(
+    conn,
+    vehicle_id: int,
+    vehicle_type: str,
+    color: str,
+    direction: str,
+    source_label: str,
+):
     query = """
-        INSERT INTO vehicle_events (vehicle_id, vehicle_type, color, direction)
-        VALUES (%s, %s, %s, %s);
+        INSERT INTO vehicle_events (vehicle_id, vehicle_type, color, direction, source_label)
+        VALUES (%s, %s, %s, %s, %s);
     """
     with conn.cursor() as cursor:
-        cursor.execute(query, (vehicle_id, vehicle_type, color, direction))
+        cursor.execute(query, (vehicle_id, vehicle_type, color, direction, source_label))
     conn.commit()
+
+
+def publish_frame(frame: np.ndarray):
+    try:
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        if ok:
+            with open(TMP_FRAME_PATH, "wb") as f:
+                f.write(buf.tobytes())
+            os.replace(TMP_FRAME_PATH, LATEST_FRAME_PATH)
+    except Exception:
+        pass
 
 
 def open_capture(source: str):
     if source.startswith("rtsp://"):
-        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-            "rtsp_transport;tcp|stimeout;5000000"
-        )
-
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
     cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
-
     if cap.isOpened():
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
-
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+            cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000)
+        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+            cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000)
     return cap
 
 
 def main():
     conn = get_db_connection()
+    ensure_schema(conn)
     model = YOLO(MODEL_PATH)
 
     active_source = RTSP_URL
@@ -113,18 +158,19 @@ def main():
     in_count = 0
     out_count = 0
     missed_frames = 0
+    last_publish = 0.0
 
-    print(f"Pipeline running on {active_source}... Press 'q' in the video window to stop.")
+    print(f"Pipeline running on {active_source} | Session={SESSION_TAG}")
 
     try:
         while True:
             grabbed = cap.grab()
             if not grabbed:
                 missed_frames += 1
-                if missed_frames >= 15:
-                    print("Stream interrupted, reconnecting...")
+                if missed_frames >= 12:
+                    print("Stream interrupted or looped, reconnecting...")
                     cap.release()
-                    time.sleep(1.5)
+                    time.sleep(1.0)
                     cap = open_capture(active_source)
                     missed_frames = 0
                 continue
@@ -143,20 +189,24 @@ def main():
                 frame,
                 persist=True,
                 classes=list(VEHICLE_CLASSES.keys()),
-                imgsz=416,
+                imgsz=IMG_SIZE,
+                conf=CONF_THRES,
+                iou=IOU_THRES,
                 verbose=False,
             )
 
             cv2.line(frame, (0, line_y), (frame_w, line_y), (0, 255, 255), 2)
             cv2.putText(
                 frame,
-                f"IN: {in_count}  OUT: {out_count}",
-                (20, 35),
+                f"IN: {in_count}  OUT: {out_count}  |  {SESSION_TAG}",
+                (14, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.9,
+                0.65,
                 (0, 255, 255),
                 2,
             )
+
+            active_ids = set()
 
             if results and results[0].boxes is not None and results[0].boxes.id is not None:
                 boxes = results[0].boxes.xyxy.cpu().numpy()
@@ -164,6 +214,7 @@ def main():
                 cls_ids = results[0].boxes.cls.int().cpu().tolist()
 
                 for box, track_id, cls_id in zip(boxes, track_ids, cls_ids):
+                    active_ids.add(track_id)
                     x1, y1, x2, y2 = map(int, box)
                     cx = (x1 + x2) // 2
                     cy = (y1 + y2) // 2
@@ -185,7 +236,9 @@ def main():
                             color = detect_color(crop)
                             try:
                                 conn = get_db_connection(conn)
-                                insert_vehicle_event(conn, track_id, v_type, color, direction)
+                                insert_vehicle_event(
+                                    conn, track_id, v_type, color, direction, SESSION_TAG
+                                )
                             except Exception as db_err:
                                 print(f"[DB ERROR] {db_err}, reconnecting...")
                                 try:
@@ -194,10 +247,16 @@ def main():
                                 except Exception:
                                     pass
                                 conn = get_db_connection()
-                                insert_vehicle_event(conn, track_id, v_type, color, direction)
+                                ensure_schema(conn)
+                                insert_vehicle_event(
+                                    conn, track_id, v_type, color, direction, SESSION_TAG
+                                )
 
                             counted_ids.add(track_id)
-                            print(f"[DB SAVED] ID={track_id} | Type={v_type} | Color={color} | Dir={direction}")
+                            print(
+                                f"[DB SAVED] Session={SESSION_TAG} | ID={track_id} | "
+                                f"Type={v_type} | Color={color} | Dir={direction}"
+                            )
 
                     prev_centers[track_id] = cy
 
@@ -213,12 +272,27 @@ def main():
                         2,
                     )
 
-            cv2.imshow("Vehicle Analytics Pipeline", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
+            # Cleanup stale tracks so memory stays low on 7.3GB RAM
+            if len(prev_centers) > 500:
+                stale = [k for k in prev_centers if k not in active_ids and k not in counted_ids]
+                for k in stale[:200]:
+                    prev_centers.pop(k, None)
+
+            now = time.time()
+            if now - last_publish >= 0.08:
+                publish_frame(frame)
+                last_publish = now
+
+            if SHOW_OPENCV_WINDOW:
+                cv2.imshow("Vehicle Analytics Pipeline", frame)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+            else:
+                time.sleep(0.01)
     finally:
         cap.release()
-        cv2.destroyAllWindows()
+        if SHOW_OPENCV_WINDOW:
+            cv2.destroyAllWindows()
         if conn and conn.closed == 0:
             conn.close()
 
