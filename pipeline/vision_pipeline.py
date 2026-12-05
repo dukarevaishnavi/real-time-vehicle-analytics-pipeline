@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 import psycopg2
 from ultralytics import YOLO
+import torch
 
 RTSP_URL = os.getenv("RTSP_URL", "rtsp://localhost:8554/traffic")
 FALLBACK_VIDEO = os.getenv("FALLBACK_VIDEO", "")
@@ -134,6 +135,10 @@ def open_capture(source: str):
             cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000)
     return cap
 
+# Limit CPU threads for more predictable inference performance
+torch.set_num_threads(4)
+torch.set_num_interop_threads(2)
+
 
 def main():
     conn = get_db_connection()
@@ -185,6 +190,8 @@ def main():
             frame_h, frame_w, _ = frame.shape
             line_y = int(frame_h * LINE_Y_RATIO)
 
+            inference_start = time.perf_counter()
+
             results = model.track(
                 frame,
                 persist=True,
@@ -194,6 +201,11 @@ def main():
                 iou=IOU_THRES,
                 verbose=False,
             )
+            
+            inference_ms = (time.perf_counter() - inference_start) * 1000
+
+            if int(time.time()) % 5 == 0:
+                print(f"[PERFORMANCE] YOLO inference: {inference_ms:.1f} ms")
 
             cv2.line(frame, (0, line_y), (frame_w, line_y), (0, 255, 255), 2)
             cv2.putText(

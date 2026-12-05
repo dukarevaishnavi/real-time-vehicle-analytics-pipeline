@@ -314,41 +314,34 @@ def get_events(
         )
 
 
-_LAST_FRAME_MTIME = None
-_LAST_FRAME_BYTES = None
-
-
-_LAST_FRAME_MTIME = None
-_LAST_FRAME_BYTES = None
-
-
-def get_latest_frame_bytes():
-    global _LAST_FRAME_MTIME, _LAST_FRAME_BYTES
-    primary = FRAME_CANDIDATES[0]
-    if not primary.exists():
-        return None
-    try:
-        mtime = primary.stat().st_mtime_ns
-        if mtime == _LAST_FRAME_MTIME and _LAST_FRAME_BYTES:
-            return None
-        data = primary.read_bytes()
-        if data:
-            _LAST_FRAME_MTIME = mtime
-            _LAST_FRAME_BYTES = data
-            return data
-    except Exception:
-        return None
-    return None
-
 
 def mjpeg_generator():
+    last_mtime = None
+    frame_path = FRAME_CANDIDATES[0]
+
     while True:
-        frame = get_latest_frame_bytes()
-        if frame:
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
-            )
+        try:
+            if frame_path.exists():
+                mtime = frame_path.stat().st_mtime_ns
+
+                if mtime != last_mtime:
+                    frame = frame_path.read_bytes()
+
+                    if frame:
+                        last_mtime = mtime
+
+                        yield (
+                            b"--frame\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            b"Content-Length: " + str(len(frame)).encode() +
+                            b"\r\n\r\n" + frame + b"\r\n"
+                        )
+
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            print(f"[VIDEO FEED ERROR] {exc}")
+
         time.sleep(0.05)
 
 
